@@ -149,3 +149,42 @@ class TestAccountService(TestCase):
         response = self.client.get(BASE_URL)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.get_json(), [])
+
+    def test_update_account(self):
+        """It should persist updated details and keep the join date when omitted."""
+        account = self._create_accounts(1)[0]
+        path = f"{BASE_URL}/{account.id}"
+        data = account.serialize()
+        del data["date_joined"]
+        data["name"] = "Updated Customer"
+        data["id"] = account.id + 1
+        response = self.client.put(path, json=data)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        expected = dict(account.serialize(), name=data["name"])
+        self.assertEqual(response.get_json(), expected)
+        self.assertEqual(self.client.get(path).get_json(), expected)
+
+    def test_update_account_not_found(self):
+        """It should return 404 when the account cannot be updated."""
+        response = self.client.put(f"{BASE_URL}/1", json=AccountFactory().serialize())
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_update_rejects_invalid_account_data(self):
+        """It should reject malformed payloads and preserve the stored account."""
+        account = self._create_accounts(1)[0]
+        path = f"{BASE_URL}/{account.id}"
+        for payload in ([], {"name": "Incomplete"}, dict(account.serialize(), date_joined="invalid")):
+            with self.subTest(payload=payload):
+                response = self.client.put(path, json=payload)
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(self.client.get(path).get_json(), account.serialize())
+
+    def test_delete_account(self):
+        """It should remove an account and allow a repeat deletion."""
+        account = self._create_accounts(1)[0]
+        path = f"{BASE_URL}/{account.id}"
+        for _ in range(2):
+            response = self.client.delete(path)
+            self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+            self.assertEqual(response.data, b"")
+        self.assertEqual(self.client.get(path).status_code, status.HTTP_404_NOT_FOUND)

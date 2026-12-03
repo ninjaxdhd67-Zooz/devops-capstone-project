@@ -116,15 +116,10 @@ class Account(db.Model, PersistentBase):
             data (dict): A dictionary containing the resource data
         """
         try:
-            self.name = data["name"]
-            self.email = data["email"]
-            self.address = data["address"]
-            self.phone_number = data.get("phone_number")
-            date_joined = data.get("date_joined")
-            if date_joined:
-                self.date_joined = date.fromisoformat(date_joined)
-            else:
-                self.date_joined = date.today()
+            name = data["name"]
+            email = data["email"]
+            address = data["address"]
+            phone_number = data.get("phone_number")
         except KeyError as error:
             raise DataValidationError("Invalid Account: missing " + error.args[0]) from error
         except TypeError as error:
@@ -132,6 +127,18 @@ class Account(db.Model, PersistentBase):
                 "Invalid Account: body of request contained "
                 "bad or no data - " + error.args[0]
             ) from error
+
+        date_joined = data.get("date_joined")
+        try:
+            joined = date.fromisoformat(date_joined) if date_joined else date.today()
+        except (TypeError, ValueError) as error:
+            raise DataValidationError("Invalid Account: date_joined must be an ISO date") from error
+
+        self.name = name
+        self.email = email
+        self.address = address
+        self.phone_number = phone_number
+        self.date_joined = joined
         return self
 
     @classmethod
