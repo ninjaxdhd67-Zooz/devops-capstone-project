@@ -80,6 +80,43 @@ class TestAccountService(TestCase):
         response = self.client.get("/")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
+    def test_security_headers(self):
+        """It should set Talisman security headers on an HTTPS response."""
+        response = self.client.get("/", base_url="https://localhost")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(response.headers["X-Frame-Options"], "SAMEORIGIN")
+        self.assertIn("default-src", response.headers["Content-Security-Policy"])
+        self.assertIn("max-age=", response.headers["Strict-Transport-Security"])
+
+    def test_cors_allows_configured_origin(self):
+        """It should allow configured origins to read Accounts responses."""
+        origin = app.config["CORS_ALLOWED_ORIGINS"][0]
+        response = self.client.get(BASE_URL, headers={"Origin": origin})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.headers["Access-Control-Allow-Origin"], origin)
+
+    def test_cors_preflight(self):
+        """It should allow the Accounts API methods and JSON content type."""
+        origin = app.config["CORS_ALLOWED_ORIGINS"][0]
+        response = self.client.options(f"{BASE_URL}/1", headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "PUT",
+            "Access-Control-Request-Headers": "Content-Type",
+        })
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.headers["Access-Control-Allow-Origin"], origin)
+        self.assertIn("PUT", response.headers["Access-Control-Allow-Methods"])
+        self.assertIn("Content-Type", response.headers["Access-Control-Allow-Headers"])
+
+    def test_cors_excludes_other_origins_and_routes(self):
+        """It should omit CORS headers outside the configured policy."""
+        origin = app.config["CORS_ALLOWED_ORIGINS"][0]
+        for path, browser_origin in ((BASE_URL, "https://other.example"), ("/health", origin)):
+            with self.subTest(path=path, origin=browser_origin):
+                response = self.client.get(path, headers={"Origin": browser_origin})
+                self.assertNotIn("Access-Control-Allow-Origin", response.headers)
+
     def test_health(self):
         """It should be healthy"""
         resp = self.client.get("/health")

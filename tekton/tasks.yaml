@@ -1,52 +1,156 @@
----
-apiVersion: tekton.dev/v1beta1
+apiVersion: tekton.dev/v1
 kind: Task
 metadata:
-  name: echo
+  name: accounts-clone
 spec:
-  description: This task will echo the message.
   params:
-    - name: message
-      description: The message to echo
-      type: string
-  steps:
-    - name: echo-message
-      image: alpine:3
-      command: [/bin/echo]
-      args: ["$(params.message)"]
----
-apiVersion: tekton.dev/v1beta1
-kind: Task
-metadata:
-  name: cleanup
-spec:
-  description: This task will clean up a workspace by deleting all of the files.
+    - name: url
+    - name: revision
   workspaces:
     - name: source
   steps:
-    - name: remove
-      image: alpine:3
-      env:
-        - name: WORKSPACE_SOURCE_PATH
-          value: $(workspaces.source.path)
+    - name: git-clone
+      image: alpine:3.22
       workingDir: $(workspaces.source.path)
-      securityContext:
-        runAsNonRoot: false
-        runAsUser: 0
+      env:
+        - name: REPO_URL
+          value: $(params.url)
+        - name: REVISION
+          value: $(params.revision)
       script: |
-        #!/usr/bin/env sh
+        #!/bin/sh
         set -eu
-        echo "Removing all files from ${WORKSPACE_SOURCE_PATH} ..."
-        # Delete any existing contents of the directory if it exists.
-        #
-        # We don't just "rm -rf ${WORKSPACE_SOURCE_PATH}" because ${WORKSPACE_SOURCE_PATH} might be "/"
-        # or the root of a mounted volume.
-        if [ -d "${WORKSPACE_SOURCE_PATH}" ] ; then
-          # Delete non-hidden files and directories
-          rm -rf "${WORKSPACE_SOURCE_PATH:?}"/*
-          # Delete files and directories starting with . but excluding ..
-          rm -rf "${WORKSPACE_SOURCE_PATH}"/.[!.]*
-          # Delete files and directories starting with .. plus any other character
-          rm -rf "${WORKSPACE_SOURCE_PATH}"/..?*
-        fi
+        apk add --no-cache git ca-certificates
+        git init source
+        git -C source fetch --depth=1 -- "$REPO_URL" "$REVISION"
+        git -C source checkout --detach FETCH_HEAD
+        git -C source log -1 --oneline
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: accounts-lint
+spec:
+  workspaces:
+    - name: source
+  steps:
+    - name: flake8
+      image: python:3.9-slim
+      script: |
+        #!/bin/sh
+        set -eu
+        cd "$(workspaces.source.path)/source"
+        python -m pip install --disable-pip-version-check --quiet flake8==4.0.1
+        echo 'Running Flake8 against the Accounts service and tests'
+        flake8 --max-line-length=127 service tests
+        echo 'Flake8 passed'
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: accounts-tests
+spec:
+  workspaces:
+    - name: source
+  sidecars:
+    - name: postgres
+      image: postgres:16-alpine
+      env:
+        - name: POSTGRES_PASSWORD
+          value: tekton-test-password
+        - name: POSTGRES_DB
+          value: accounts_test
+  steps:
+    - name: nosetests
+      image: python:3.9-slim
+      env:
+        - name: DATABASE_URI
+          value: postgresql://postgres:tekton-test-password@127.0.0.1:5432/accounts_test
+      script: |
+        #!/bin/sh
+        set -eu
+        cd "$(workspaces.source.path)/source"
+        python -m pip install --disable-pip-version-check --quiet -r requirements.txt
+        python - <<'PY'
+        import os
+        import time
+        import psycopg2
 
+        for attempt in range(30):
+            try:
+                connection = psycopg2.connect(os.environ['DATABASE_URI'])
+                connection.close()
+                break
+            except psycopg2.OperationalError:
+                if attempt == 29:
+                    raise
+                time.sleep(2)
+        PY
+        nosetests
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: accounts-build
+spec:
+  params:
+    - name: image
+    - name: insecure-registry
+  results:
+    - name: digest
+      description: Registry manifest digest produced by BuildKit.
+  workspaces:
+    - name: source
+  steps:
+    - name: build-and-push
+      image: moby/buildkit:v0.35.1
+      securityContext:
+        privileged: true
+      env:
+        - name: IMAGE
+          value: $(params.image)
+        - name: INSECURE_REGISTRY
+          value: $(params.insecure-registry)
+        - name: BUILDKITD_FLAGS
+          value: --oci-worker-snapshotter=native
+      script: |
+        #!/bin/sh
+        set -eu
+        cd "$(workspaces.source.path)/source"
+        buildctl-daemonless.sh build --frontend dockerfile.v0 \
+          --local context=. --local dockerfile=. --progress plain \
+          --output "type=image,name=$IMAGE,push=true,registry.insecure=$INSECURE_REGISTRY" \
+          --metadata-file /tmp/accounts-image.json
+        grep '"containerimage.digest"' /tmp/accounts-image.json \
+          | grep -o 'sha256:[a-f0-9]\{64\}' | tr -d '\n' > "$(results.digest.path)"
+        test "$(wc -c < "$(results.digest.path)")" -eq 71
+        printf 'Pushed %s with digest %s\n' "$IMAGE" "$(cat "$(results.digest.path)")"
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: accounts-deploy
+spec:
+  params:
+    - name: image
+  workspaces:
+    - name: source
+  steps:
+    - name: apply-and-verify
+      image: curlimages/curl:8.14.1
+      env:
+        - name: IMAGE
+          value: $(params.image)
+      script: |
+        #!/bin/sh
+        set -eu
+        cd /tmp
+        curl -fsSLO https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl
+        curl -fsSLO https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl.sha256
+        printf '%s  kubectl\n' "$(cat kubectl.sha256)" | sha256sum -c -
+        chmod +x kubectl
+        cd "$(workspaces.source.path)/source"
+        /tmp/kubectl set image --local -f deploy/deployment.yaml "accounts=$IMAGE" -o yaml > /tmp/accounts-deployment.yaml
+        /tmp/kubectl apply -f /tmp/accounts-deployment.yaml -f deploy/service.yaml
+        /tmp/kubectl rollout status deployment/accounts --timeout=180s
+        /tmp/kubectl get deployment,pods,replicasets,service -l app=accounts -o wide

@@ -1,12 +1,6 @@
-#
-# This pipeline needs the following tasks from Tekton Catalog
-#   - git-clone
-#   - flake8
-#
----
-apiVersion: tekton.dev/v1beta1
+apiVersion: tekton.dev/v1
 kind: Pipeline
-metadata:  
+metadata:
   name: cd-pipeline
 spec:
   workspaces:
@@ -15,24 +9,55 @@ spec:
     - name: repo-url
     - name: branch
       default: main
+    - name: build-image
+    - name: deploy-image
+      description: Image repository reachable from the Kubernetes nodes, without a tag.
+    - name: insecure-registry
+      default: "false"
   tasks:
-    - name: init
+    - name: clone
+      taskRef:
+        name: accounts-clone
+      params:
+        - name: url
+          value: $(params.repo-url)
+        - name: revision
+          value: $(params.branch)
       workspaces:
         - name: source
-          workspace: pipeline-workspace          
+          workspace: pipeline-workspace
+    - name: lint
       taskRef:
-        name: cleanup
-
-    - name: clone
+        name: accounts-lint
+      runAfter: [clone]
       workspaces:
-        - name: output
-          workspace: pipeline-workspace          
+        - name: source
+          workspace: pipeline-workspace
+    - name: tests
       taskRef:
-        name: git-clone
+        name: accounts-tests
+      runAfter: [clone]
+      workspaces:
+        - name: source
+          workspace: pipeline-workspace
+    - name: build
+      taskRef:
+        name: accounts-build
+      runAfter: [lint, tests]
       params:
-      - name: url
-        value: $(params.repo-url)
-      - name: revision
-        value: $(params.branch)
-      runAfter:
-        - init
+        - name: image
+          value: $(params.build-image)
+        - name: insecure-registry
+          value: $(params.insecure-registry)
+      workspaces:
+        - name: source
+          workspace: pipeline-workspace
+    - name: deploy
+      taskRef:
+        name: accounts-deploy
+      params:
+        - name: image
+          value: $(params.deploy-image)@$(tasks.build.results.digest)
+      workspaces:
+        - name: source
+          workspace: pipeline-workspace

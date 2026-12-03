@@ -1,0 +1,214 @@
+name: Docker, Kubernetes and Tekton
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'requirements.txt'
+      - 'service/**'
+      - 'tests/**'
+      - 'deploy/**'
+      - 'tekton/**'
+      - '.github/workflows/deployment-validation.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build the Docker image and open the app in Chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          docker build --tag accounts:verified .
+          docker image ls --no-trunc accounts:verified \
+            --format 'table {{.Repository}}\t{{.Tag}}\t{{.ID}}\t{{.CreatedAt}}\t{{.Size}}' \
+            > evidence/kube-images.txt
+          docker network create accounts-demo
+          docker run -d --name accounts-demo-db --network accounts-demo \
+            -e POSTGRES_DB=accounts -e POSTGRES_PASSWORD=local-demo-password postgres:16-alpine
+          for attempt in {1..30}; do
+            if docker exec accounts-demo-db pg_isready -h 127.0.0.1 -U postgres -d accounts; then break; fi
+            sleep 2
+          done
+          docker run -d --name accounts-demo-web --network accounts-demo \
+            -p 127.0.0.1:8080:8080 \
+            -e DATABASE_URI=postgresql://postgres:local-demo-password@accounts-demo-db:5432/accounts \
+            accounts:verified
+          curl --fail --silent --show-error --retry 20 --retry-all-errors --retry-delay 1 \
+            http://127.0.0.1:8080/health
+          google-chrome --headless --disable-gpu --no-sandbox \
+            --user-data-dir="$(mktemp -d)" --dump-dom http://127.0.0.1:8080/ > "$RUNNER_TEMP/accounts.html"
+          python3 - "$RUNNER_TEMP/accounts.html" <<'PY'
+          import html
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          document = Path(sys.argv[1]).read_text()
+          match = re.search(r"<pre\b[^>]*>(.*?)</pre>", document, re.S)
+          if match is None:
+              raise SystemExit("Chrome did not render a JSON response")
+          payload = json.loads(html.unescape(match.group(1)))
+          assert payload["name"] == "Account REST API Service"
+          assert payload["version"] == "1.0"
+          Path("evidence/kube-app-output.json").write_text(json.dumps(payload, indent=2) + "\n")
+          PY
+
+      - name: Deploy the Docker image to a Kubernetes cluster
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh_kind=https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0
+          curl --fail --silent --show-error --location "$gh_kind/kind-linux-amd64" -o "$RUNNER_TEMP/kind"
+          expected="$(curl -fsSL "$gh_kind/kind-linux-amd64.sha256sum" | awk '{print $1}')"
+          printf '%s  %s\n' "$expected" "$RUNNER_TEMP/kind" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/kind"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          cat > "$RUNNER_TEMP/kind.yaml" <<'KIND'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          containerdConfigPatches:
+            - |-
+              [plugins."io.containerd.grpc.v1.cri".registry]
+                config_path = "/etc/containerd/certs.d"
+          KIND
+          "$RUNNER_TEMP/kind" create cluster --name accounts --config "$RUNNER_TEMP/kind.yaml" \
+            --image kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0 \
+            --wait 120s
+          kubectl_url=https://dl.k8s.io/release/v1.35.8/bin/linux/amd64
+          curl -fsSL "$kubectl_url/kubectl" -o "$RUNNER_TEMP/kubectl"
+          expected="$(curl -fsSL "$kubectl_url/kubectl.sha256")"
+          printf '%s  %s\n' "$expected" "$RUNNER_TEMP/kubectl" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/kubectl"
+          export PATH="$RUNNER_TEMP:$PATH"
+
+          docker run -d --name accounts-registry --network kind \
+            -p 127.0.0.1:5001:5000 registry:2
+          for node in $("$RUNNER_TEMP/kind" get nodes --name accounts); do
+            docker exec "$node" mkdir -p /etc/containerd/certs.d/localhost:5001
+            printf '[host."http://accounts-registry:5000"]\n  capabilities = ["pull", "resolve"]\n' \
+              | docker exec -i "$node" sh -c 'cat > /etc/containerd/certs.d/localhost:5001/hosts.toml'
+          done
+
+          kubectl create namespace accounts-lab
+          kubectl -n accounts-lab create secret generic accounts-database \
+            --from-literal=uri=postgresql://postgres:cluster-demo-password@postgres:5432/accounts
+          kubectl -n accounts-lab create deployment postgres --image=postgres:16-alpine
+          kubectl -n accounts-lab set env deployment/postgres POSTGRES_DB=accounts POSTGRES_PASSWORD=cluster-demo-password
+          kubectl -n accounts-lab expose deployment postgres --port=5432
+          kubectl -n accounts-lab rollout status deployment/postgres --timeout=120s
+          kubectl -n accounts-lab exec deployment/postgres -- sh -c \
+            'until pg_isready -h 127.0.0.1 -U postgres -d accounts; do sleep 1; done'
+
+          docker tag accounts:verified localhost:5001/accounts:manual
+          docker push localhost:5001/accounts:manual
+          kubectl set image --local -f deploy/deployment.yaml \
+            accounts=localhost:5001/accounts:manual -o yaml > "$RUNNER_TEMP/deployment.yaml"
+          kubectl -n accounts-lab apply -f "$RUNNER_TEMP/deployment.yaml" -f deploy/service.yaml
+          kubectl -n accounts-lab rollout status deployment/accounts --timeout=150s
+          kubectl -n accounts-lab get deployment,pods,replicasets,service -l app=accounts -o wide \
+            > evidence/kube-deploy-accounts.txt
+          kubectl -n accounts-lab port-forward service/accounts 18080:8080 > "$RUNNER_TEMP/forward.log" 2>&1 &
+          forward_pid=$!
+          trap 'kill "$forward_pid" 2>/dev/null || true' EXIT
+          curl --fail --silent --show-error --retry 15 --retry-all-errors --retry-delay 1 \
+            http://127.0.0.1:18080/health
+
+      - name: Run the Tekton release pipeline and collect every task log
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl apply -f https://github.com/tektoncd/pipeline/releases/download/v1.19.0/release.yaml
+          kubectl -n tekton-pipelines rollout status deployment/tekton-pipelines-controller --timeout=240s
+          kubectl -n tekton-pipelines rollout status deployment/tekton-pipelines-webhook --timeout=240s
+          curl -fsSL https://github.com/tektoncd/cli/releases/download/v0.47.0/tkn_0.47.0_Linux_x86_64.tar.gz \
+            | tar -xz -C "$RUNNER_TEMP" tkn
+          kubectl -n accounts-lab apply -f tekton/rbac.yaml -f tekton/tasks.yaml -f tekton/pipeline.yaml
+          registry_ip="$(docker inspect --format '{{(index .NetworkSettings.Networks "kind").IPAddress}}' accounts-registry)"
+          run="accounts-cd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          cat <<RUN | kubectl -n accounts-lab create -f -
+          apiVersion: tekton.dev/v1
+          kind: PipelineRun
+          metadata:
+            name: $run
+          spec:
+            pipelineRef:
+              name: cd-pipeline
+            taskRunTemplate:
+              serviceAccountName: accounts-pipeline
+            timeouts:
+              pipeline: 10m
+            params:
+              - name: repo-url
+                value: https://github.com/$GITHUB_REPOSITORY.git
+              - name: branch
+                value: "$GITHUB_SHA"
+              - name: build-image
+                value: "$registry_ip:5000/accounts:cd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+              - name: deploy-image
+                value: localhost:5001/accounts
+              - name: insecure-registry
+                value: "true"
+            workspaces:
+              - name: pipeline-workspace
+                volumeClaimTemplate:
+                  spec:
+                    accessModes: [ReadWriteOnce]
+                    resources:
+                      requests:
+                        storage: 1Gi
+          RUN
+
+          result=1
+          for attempt in {1..120}; do
+            state="$(kubectl -n accounts-lab get "pipelinerun/$run" \
+              -o 'jsonpath={.status.conditions[?(@.type=="Succeeded")].status}')"
+            case "$state" in
+              True) result=0; break ;;
+              False) break ;;
+            esac
+            sleep 5
+          done
+          "$RUNNER_TEMP/tkn" -n accounts-lab pipelinerun logs "$run" > evidence/pipelinerun.txt || result=$?
+          kubectl -n accounts-lab get pipelinerun,taskrun
+          kubectl -n accounts-lab get pods -o wide
+          if (( result != 0 )); then
+            kubectl -n accounts-lab describe "pipelinerun/$run"
+            kubectl -n accounts-lab get events --sort-by=.lastTimestamp
+            exit "$result"
+          fi
+          deployed_image="$(kubectl -n accounts-lab get deployment/accounts -o 'jsonpath={.spec.template.spec.containers[0].image}')"
+          [[ "$deployed_image" == localhost:5001/accounts@sha256:* ]]
+          printf 'Deployed image: %s\n' "$deployed_image"
+
+      - name: Print submission evidence to the job log
+        if: always()
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for evidence_file in evidence/*; do
+            name="$(basename "$evidence_file")"
+            printf 'EVIDENCE_BEGIN %s\n' "$name"
+            cat "$evidence_file"
+            printf 'EVIDENCE_END %s\n' "$name"
+          done
+
+      - name: Upload submission evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-evidence
+          path: evidence/
+          if-no-files-found: warn
