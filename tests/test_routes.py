@@ -8,6 +8,7 @@ Test cases can be run with the following:
 import os
 import logging
 from unittest import TestCase
+from urllib.parse import urlsplit
 from tests.factories import AccountFactory
 from service.common import status  # HTTP Status Codes
 from service.models import db, Account, init_db
@@ -98,7 +99,7 @@ class TestAccountService(TestCase):
 
         # Make sure location header is set
         location = response.headers.get("Location", None)
-        self.assertIsNotNone(location)
+        self.assertEqual(urlsplit(location).path, f"{BASE_URL}/{response.get_json()['id']}")
 
         # Check the data is correct
         new_account = response.get_json()
@@ -123,4 +124,28 @@ class TestAccountService(TestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_415_UNSUPPORTED_MEDIA_TYPE)
 
-    # ADD YOUR TEST CASES HERE ...
+    def test_get_account(self):
+        """It should read a customer account by ID."""
+        account = self._create_accounts(1)[0]
+        response = self.client.get(f"{BASE_URL}/{account.id}")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.get_json(), account.serialize())
+
+    def test_get_account_not_found(self):
+        """It should return 404 for an account that does not exist."""
+        response = self.client.get(f"{BASE_URL}/1")
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(response.get_json()["status"], status.HTTP_404_NOT_FOUND)
+
+    def test_list_accounts(self):
+        """It should list all customer accounts."""
+        accounts = self._create_accounts(5)
+        response = self.client.get(BASE_URL)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertCountEqual(response.get_json(), [account.serialize() for account in accounts])
+
+    def test_list_accounts_empty(self):
+        """It should return an empty array when no accounts exist."""
+        response = self.client.get(BASE_URL)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.get_json(), [])
